@@ -16,7 +16,7 @@
         </div>
         <div class="brand-text">
           <h1>Thermal-Clamp Profiler</h1>
-          <p class="subtitle">iOS USB Battery &amp; Thermal Telemetry · Milestone 1</p>
+          <p class="subtitle">iOS USB &amp; Wireless Battery / Thermal Telemetry · v1.0</p>
         </div>
       </div>
 
@@ -32,6 +32,15 @@
         </button>
         <button
           type="button"
+          id="btn-mode-compare"
+          class="mode-btn"
+          role="tab"
+          aria-selected="false"
+        >
+          Compare Runs (A/B)
+        </button>
+        <button
+          type="button"
           id="btn-mode-live"
           class="mode-btn"
           role="tab"
@@ -42,20 +51,56 @@
       </nav>
     </header>
 
+    <!-- Device & Battery Health Metadata Strip -->
+    <section class="device-bar" id="device-bar" aria-label="Connected iPhone hardware metadata">
+      <div class="device-bar-group">
+        <span class="device-pill" id="dev-model">iPhone: Not detected</span>
+        <span class="device-pill" id="dev-battery">Battery Health: --</span>
+        <span class="device-pill" id="dev-power">System Load: --</span>
+      </div>
+      <div class="device-bar-group">
+        <button type="button" id="btn-detect-device" class="btn btn-secondary btn-compact">Detect iPhone</button>
+      </div>
+    </section>
+
     <!-- Context Toolbar -->
     <section class="toolbar" aria-label="Session controls">
       <!-- Inspect Saved Run Controls -->
       <div id="controls-inspect" class="control-group">
         <label class="field-label" for="run-select">Saved Run</label>
         <select id="run-select" class="select-input" aria-label="Select telemetry CSV run"></select>
-        <button type="button" id="btn-refresh-runs" class="btn btn-secondary">Refresh</button>
+        <button type="button" id="btn-refresh-runs" class="btn btn-secondary btn-compact">Refresh</button>
+        <button type="button" id="btn-inspect-png" class="btn btn-export btn-compact" title="Download shareable dark-mode PNG benchmark card">Export PNG</button>
+        <button type="button" id="btn-inspect-json" class="btn btn-secondary btn-compact" title="Download structured JSON benchmark report">Export JSON</button>
         <div class="run-meta-pill" id="inspect-meta">Loading baseline telemetry…</div>
       </div>
 
-      <!-- Live USB Monitor Controls -->
+      <!-- Compare Runs (A/B) Controls -->
+      <div id="controls-compare" class="control-group hidden">
+        <label class="field-label" for="compare-baseline-select">Baseline (A)</label>
+        <select id="compare-baseline-select" class="select-input select-compact" aria-label="Select baseline telemetry run"></select>
+        <button type="button" id="btn-compare-swap" class="btn btn-secondary btn-compact" title="Swap Baseline A and Candidate B">⇄</button>
+        <label class="field-label" for="compare-candidate-select">Candidate (B)</label>
+        <select id="compare-candidate-select" class="select-input select-compact" aria-label="Select candidate telemetry run"></select>
+        <select id="compare-align-select" class="select-input select-align" aria-label="Select comparison alignment mode">
+          <option value="temp">Align by Start Temp</option>
+          <option value="time">Align by Time (00:00)</option>
+        </select>
+        <button type="button" id="btn-compare-refresh" class="btn btn-secondary btn-compact">Refresh</button>
+        <button type="button" id="btn-compare-png" class="btn btn-export btn-compact" title="Download shareable A/B comparison PNG card">Export PNG</button>
+        <button type="button" id="btn-compare-json" class="btn btn-secondary btn-compact" title="Download A/B comparison JSON report">Export JSON</button>
+      </div>
+
+      <!-- Live Monitor Controls (USB or Wi-Fi Wireless) -->
       <div id="controls-live" class="control-group hidden">
-        <label class="field-label" for="live-label-input">Run Label</label>
-        <div class="label-input-wrap">
+        <label class="field-label" for="live-connection-select">Link</label>
+        <select id="live-connection-select" class="select-input select-align" aria-label="Select USB or Wi-Fi connection mode">
+          <option value="auto">Auto (USB / Wi-Fi)</option>
+          <option value="wifi">Wi-Fi (Wireless)</option>
+          <option value="usb">USB Cable Only</option>
+        </select>
+        <label class="field-label" for="live-label-input">Label</label>
+        <div class="label-input-wrap" id="live-label-wrap">
           <span class="label-prefix">telemetry_</span>
           <input
             type="text"
@@ -68,11 +113,15 @@
           >
           <span class="label-suffix">.csv</span>
         </div>
+        <label class="toggle-chip" title="Uncheck to watch live cooldown temperature without saving a CSV file">
+          <input type="checkbox" id="live-save-csv" checked>
+          <span>Save CSV</span>
+        </label>
         <button type="button" id="btn-live-start" class="btn btn-primary">Start Recording</button>
         <button type="button" id="btn-live-stop" class="btn btn-danger" disabled>Stop Recording</button>
         <div class="live-status-pill status-idle" id="live-status-pill">
           <span class="status-dot"></span>
-          <span id="live-status-text">READY · USB IDLE</span>
+          <span id="live-status-text">READY · IDLE</span>
         </div>
       </div>
 
@@ -82,11 +131,117 @@
       </div>
     </section>
 
+    <!-- Between-Match Cooldown Target & Alert Controls -->
+    <section id="cooldown-bar" class="cooldown-bar" aria-label="Cooldown target alert settings">
+      <div class="cooldown-bar-group">
+        <span class="field-label">Play Target Temp</span>
+        <div class="stepper-wrap">
+          <button type="button" id="btn-target-down" class="stepper-btn" aria-label="Decrease target temperature">−</button>
+          <input
+            type="number"
+            id="cooldown-target-input"
+            class="stepper-input"
+            value="35.0"
+            min="28.0"
+            max="39.5"
+            step="0.5"
+            aria-label="Cool enough to play target temperature in Celsius"
+          >
+          <span class="stepper-unit">°C</span>
+          <button type="button" id="btn-target-up" class="stepper-btn" aria-label="Increase target temperature">+</button>
+        </div>
+      </div>
+
+      <div class="cooldown-bar-group">
+        <label class="toggle-chip">
+          <input type="checkbox" id="cooldown-sound-toggle" checked>
+          <span>Alert Chime</span>
+        </label>
+        <button type="button" id="btn-test-chime" class="btn btn-secondary btn-compact">Test Chime</button>
+        <label class="toggle-chip">
+          <input type="checkbox" id="cooldown-desktop-toggle">
+          <span>Desktop Notification</span>
+        </label>
+        <span class="cooldown-note" id="cooldown-alert-note">Alerts fire in Live USB mode when temp cools to target</span>
+      </div>
+    </section>
+
+    <!-- Cool Enough to Play Celebration Banner (Live USB Mode) -->
+    <div id="cooldown-ready-banner" class="ready-banner hidden" role="alert" aria-live="assertive">
+      <div class="ready-banner-content">
+        <span class="ready-pill">COOL ENOUGH TO PLAY</span>
+        <span class="ready-banner-text" id="cooldown-ready-text"></span>
+      </div>
+      <button type="button" id="btn-dismiss-ready" class="btn btn-secondary btn-compact">Dismiss</button>
+    </div>
+
     <!-- Live diagnostic notice banner (only visible when Live USB reports status/errors) -->
     <div id="live-banner" class="notice-banner hidden" role="status" aria-live="polite"></div>
 
-    <!-- KPI Cards Strip -->
-    <section class="kpi-grid" aria-label="Key telemetry indicators">
+    <!-- A/B Comparison Verdict Banner & Scorecard (Compare Mode only) -->
+    <section id="compare-verdict-card" class="verdict-card hidden" aria-label="A/B comparison verdict">
+      <div class="verdict-top">
+        <div class="verdict-main">
+          <span class="verdict-badge verdict-reject" id="compare-verdict-badge">REJECT</span>
+          <div>
+            <div class="verdict-headline" id="compare-verdict-headline">Select two runs to compare</div>
+            <div class="verdict-summary" id="compare-verdict-summary">Waiting for comparison…</div>
+          </div>
+        </div>
+        <div class="verdict-align-chip" id="compare-align-note">Alignment: --</div>
+      </div>
+      <div class="criteria-strip" id="compare-criteria-list"></div>
+      <div class="compare-hint hidden" id="compare-same-file-hint">
+        Same file selected for Baseline (A) and Candidate (B). Record a second run in Live USB Monitor to test a real tweak!
+      </div>
+    </section>
+
+    <!-- A/B Delta KPI Strip (Compare Mode only) -->
+    <section id="compare-kpi-grid" class="kpi-grid kpi-grid-5 hidden" aria-label="A/B comparison deltas">
+      <article class="kpi-card">
+        <div class="kpi-label">Heating Slope Delta (B − A)</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="cmp-slope-delta">--</span>
+          <span class="kpi-unit">°C/min</span>
+        </div>
+        <div class="kpi-sub" id="cmp-slope-sub">A: -- · B: --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Peak Temp Delta (Matched)</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="cmp-peak-delta">--</span>
+        </div>
+        <div class="kpi-sub" id="cmp-peak-sub">A: -- · B: --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Thermal Clamp Outcome</div>
+        <div class="kpi-value-row">
+          <span class="status-badge badge-waiting" id="cmp-clamp-badge">--</span>
+        </div>
+        <div class="kpi-sub" id="cmp-clamp-sub">A: -- · B: --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Min Voltage Delta (B − A)</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="cmp-voltage-delta">--</span>
+        </div>
+        <div class="kpi-sub" id="cmp-voltage-sub">A: -- mV · B: -- mV</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Bottleneck Separation</div>
+        <div class="kpi-value-row">
+          <span class="kpi-secondary" id="cmp-bottleneck-val">--</span>
+        </div>
+        <div class="kpi-sub" id="cmp-bottleneck-sub">Thermal Clamp vs Voltage Sag</div>
+      </article>
+    </section>
+
+    <!-- Single-Run KPI Cards Strip -->
+    <section id="single-kpi-grid" class="kpi-grid" aria-label="Key telemetry indicators">
       <article class="kpi-card">
         <div class="kpi-label">Battery Temp (Current / Peak)</div>
         <div class="kpi-value-row">
@@ -129,6 +284,15 @@
         </div>
         <div class="kpi-sub" id="kpi-voltage-sub">Min -- mV · Peak -- mA</div>
       </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Cooldown Target</div>
+        <div class="kpi-value-row">
+          <span class="status-badge badge-waiting" id="kpi-cooldown-badge">WAITING</span>
+          <span class="kpi-secondary" id="kpi-cooldown-value"></span>
+        </div>
+        <div class="kpi-sub" id="kpi-cooldown-sub">Target &le; 35.0 °C</div>
+      </article>
     </section>
 
     <!-- Synchronized 3-Panel Telemetry Chart -->
@@ -136,12 +300,20 @@
       <div class="charts-header">
         <div class="charts-title-group">
           <h2 id="charts-title">Telemetry Waveform</h2>
-          <div class="legend">
+          <div class="legend" id="legend-single">
             <span class="legend-item"><i class="swatch swatch-temp"></i>Temp (°C)</span>
             <span class="legend-item"><i class="swatch swatch-thresh"></i>40.0 °C Threshold</span>
+            <span class="legend-item"><i class="swatch swatch-ready"></i>Play Target</span>
             <span class="legend-item"><i class="swatch swatch-clamp"></i>Thermal Clamp</span>
             <span class="legend-item"><i class="swatch swatch-current"></i>Current (mA)</span>
             <span class="legend-item"><i class="swatch swatch-voltage"></i>Voltage (mV)</span>
+          </div>
+          <div class="legend hidden" id="legend-compare">
+            <span class="legend-item"><i class="swatch swatch-cmp-a"></i>Baseline (A · dashed)</span>
+            <span class="legend-item"><i class="swatch swatch-cmp-b"></i>Candidate (B · solid)</span>
+            <span class="legend-item"><i class="swatch swatch-thresh"></i>40.0 °C Threshold</span>
+            <span class="legend-item"><i class="swatch swatch-align"></i>Align Temp</span>
+            <span class="legend-item"><i class="swatch swatch-clamp"></i>Clamp Markers</span>
           </div>
         </div>
         <div class="hover-readout" id="hover-readout">
@@ -155,7 +327,7 @@
             <span>BATTERY TEMPERATURE</span>
             <span class="panel-unit">°C</span>
           </div>
-          <canvas id="canvas-temp" class="chart-canvas" height="210"></canvas>
+          <canvas id="canvas-temp" class="chart-canvas chart-canvas-temp" data-height="210"></canvas>
         </div>
 
         <div class="panel-wrap">
@@ -163,7 +335,7 @@
             <span>BATTERY NET CURRENT</span>
             <span class="panel-unit">mA (negative = battery discharge)</span>
           </div>
-          <canvas id="canvas-current" class="chart-canvas" height="175"></canvas>
+          <canvas id="canvas-current" class="chart-canvas chart-canvas-sub" data-height="175"></canvas>
         </div>
 
         <div class="panel-wrap">
@@ -171,13 +343,13 @@
             <span>BATTERY VOLTAGE</span>
             <span class="panel-unit">mV</span>
           </div>
-          <canvas id="canvas-voltage" class="chart-canvas" height="175"></canvas>
+          <canvas id="canvas-voltage" class="chart-canvas chart-canvas-sub" data-height="175"></canvas>
         </div>
       </div>
     </section>
 
-    <!-- Diagnostic Summary Footer -->
-    <section class="diagnostics-card" aria-label="Analysis summary">
+    <!-- Single-Run Diagnostic Summary Footer -->
+    <section id="single-diag-card" class="diagnostics-card" aria-label="Analysis summary">
       <div class="diag-row">
         <span class="diag-label">Diagnostic Verdict</span>
         <span class="diag-text" id="diag-reason">Loading analysis…</span>
@@ -187,6 +359,20 @@
         <span id="diag-power">Peak Discharge: --</span>
         <span id="diag-soc">Battery SoC: --</span>
         <span id="diag-window">Time Range: --</span>
+      </div>
+    </section>
+
+    <!-- Compare Diagnostic Footer (Compare Mode only) -->
+    <section id="compare-diag-card" class="diagnostics-card hidden" aria-label="Comparison root cause summary">
+      <div class="diag-row">
+        <span class="diag-label">Root-Cause Analysis</span>
+        <span class="diag-text" id="cmp-diag-root-cause">--</span>
+      </div>
+      <div class="diag-stats">
+        <span id="cmp-diag-dur-a">Baseline (A): --</span>
+        <span id="cmp-diag-dur-b">Candidate (B): --</span>
+        <span id="cmp-diag-shared">Shared Window: --</span>
+        <span id="cmp-diag-power">Avg Power Δ: --</span>
       </div>
     </section>
   </div>

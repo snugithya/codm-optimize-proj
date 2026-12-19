@@ -259,6 +259,8 @@ class TestSyntheticScenarios(unittest.TestCase):
         empty = analyzer.analyze_samples([])
         self.assertEqual(empty["sample_count"], 0)
         self.assertFalse(empty["clamp_detected"])
+        self.assertFalse(empty["cooldown_ready"])
+        self.assertEqual(empty["cooldown_status"], "WAITING")
 
         rows = [
             {"timestamp": "23:59:50", "temp_c": 36.0, "voltage_mv": 4200, "amperage_ma": -50, "power_w": 0.21, "soc_pct": 80, "charging": False},
@@ -266,6 +268,218 @@ class TestSyntheticScenarios(unittest.TestCase):
         ]
         rep = analyzer.analyze_samples(rows)
         self.assertEqual(rep["duration_s"], 30)
+
+
+class TestCooldownEvaluation(unittest.TestCase):
+    def test_cooldown_states_and_eta_math(self) -> None:
+        # Ready at or below target
+        ready = analyzer.evaluate_cooldown(34.8, -0.4, cooldown_target_c=35.0)
+        self.assertTrue(ready["ready"])
+        self.assertEqual(ready["status"], "READY")
+        self.assertEqual(ready["eta_minutes"], 0.0)
+        self.assertEqual(ready["display"], "READY TO PLAY")
+        self.assertAlmostEqual(ready["headroom_c"], 5.7, places=1)
+
+        # Cooling above target: 3.0 °C above target at -0.5 °C/min -> 6.0 min ETA
+        cooling = analyzer.evaluate_cooldown(38.0, -0.5, cooldown_target_c=35.0)
+        self.assertFalse(cooling["ready"])
+        self.assertTrue(cooling["rearm_needed"])
+        self.assertEqual(cooling["status"], "COOLING")
+        self.assertAlmostEqual(cooling["eta_minutes"], 6.0, places=1)
+        self.assertEqual(cooling["display"], "~6.0 min")
+
+        # Hysteresis band: 35.1 °C is above target (not ready) but below rearm threshold (35.3 °C)
+        hyst = analyzer.evaluate_cooldown(35.1, 0.0, cooldown_target_c=35.0)
+        self.assertFalse(hyst["ready"])
+        self.assertFalse(hyst["rearm_needed"])
+        self.assertEqual(hyst["status"], "HOLDING")
+
+        # Heating above target
+        heating = analyzer.evaluate_cooldown(38.5, 0.3, cooldown_target_c=35.0)
+        self.assertFalse(heating["ready"])
+        self.assertEqual(heating["status"], "HEATING")
+        self.assertIsNone(heating["eta_minutes"])
+
+    def test_cooldown_integrated_in_analyze_samples(self) -> None:
+        # Cooling linearly at -0.5 °C/min from 39.5 °C to 38.0 °C over 3 minutes
+        pts = [
+            (0, 39.5, 4296, 0),
+            (60, 39.0, 4296, 0),
+            (120, 38.5, 4296, 0),
+            (180, 38.0, 4296, 0),
+        ]
+        rep = analyzer.analyze_samples(_make_series(pts), cooldown_target_c=35.0)
+        self.assertFalse(rep["cooldown_ready"])
+        self.assertEqual(rep["cooldown_status"], "COOLING")
+        self.assertAlmostEqual(rep["cooldown"]["eta_minutes"], 6.0, places=1)
+
+        # Same series with a higher target (38.0 °C) is immediately ready
+        rep_ready = analyzer.analyze_samples(_make_series(pts), cooldown_target_c=38.0)
+        self.assertTrue(rep_ready["cooldown_ready"])
+        self.assertEqual(rep_ready["cooldown_status"], "READY")
+
+
+class TestABComparator(unittest.TestCase):
+    @staticmethod
+    def _load_baseline_rows() -> list[dict]:
+        with BASELINE_CSV.open("r", newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    def test_compare_identical_baseline_emits_reject(self) -> None:
+        rows = self._load_baseline_rows()
+        cmp = analyzer.compare_runs(
+            rows,
+            rows,
+            baseline_label="telemetry_baseline.csv",
+            candidate_label="telemetry_baseline.csv",
+        )
+        self.assertEqual(cmp["verdict"], "REJECT")
+        self.assertEqual(cmp["alignment"]["mode_used"], "temp")
+        self.assertEqual(cmp["alignment"]["align_temp_c"], 37.19)
+        self.assertEqual(cmp["deltas"]["heating_slope_c_per_min"], 0.0)
+        self.assertEqual(cmp["deltas"]["peak_temp_matched_c"], 0.0)
+        self.assertEqual(cmp["root_cause"]["baseline"]["code"], "THERMAL_CLAMP")
+        self.assertEqual(cmp["root_cause"]["candidate"]["code"], "THERMAL_CLAMP")
+
+    def test_compare_aligns_by_starting_temp_and_passes_slower_cooler_candidate(self) -> None:
+        baseline_rows = self._load_baseline_rows()
+        # Candidate starts cooler at 34.8 °C, reaches 37.2 °C at 240s, then heats slowly (+0.12 °C/min) without clamping
+        cand_pts = [
+            (0, 34.8, 4296, -120),
+            (60, 35.4, 4295, -120),
+            (120, 36.0, 4295, -120),
+            (180, 36.6, 4295, -120),
+            (240, 37.2, 4294, -120),  # crosses Baseline's 37.19 °C start here!
+            (360, 37.44, 4294, -120),
+            (480, 37.68, 4294, -120),
+            (600, 37.92, 4294, -120),
+            (720, 38.16, 4294, -120),
+            (840, 38.40, 4294, -120),
+            (960, 38.64, 4294, -120),
+            (1080, 38.88, 4294, -120),
+        ]
+        cmp = analyzer.compare_runs(baseline_rows, _make_series(cand_pts), align_mode="temp")
+        self.assertEqual(cmp["verdict"], "PASS")
+        self.assertEqual(cmp["alignment"]["mode_used"], "temp")
+        self.assertEqual(cmp["alignment"]["baseline_offset_s"], 0)
+        self.assertEqual(cmp["alignment"]["candidate_offset_s"], 240)
+        self.assertLess(cmp["deltas"]["heating_slope_c_per_min"], -0.1)
+        self.assertEqual(cmp["root_cause"]["baseline"]["code"], "THERMAL_CLAMP")
+        self.assertEqual(cmp["root_cause"]["candidate"]["code"], "NONE")
+
+    def test_compare_candidate_completely_below_baseline_start_temp_falls_back_cleanly(self) -> None:
+        baseline_rows = self._load_baseline_rows()
+        # Candidate with fan stays 33.5 -> 36.0 °C over 15 minutes (never even hits 37.19 °C)
+        cand_pts = [(t, round(33.5 + (t / 900.0) * 2.5, 2), 4296, -120) for t in range(0, 901, 60)]
+        cmp = analyzer.compare_runs(baseline_rows, _make_series(cand_pts), align_mode="temp")
+        self.assertEqual(cmp["alignment"]["mode_used"], "time_fallback")
+        self.assertFalse(cmp["alignment"]["overlap_found"])
+        self.assertEqual(cmp["verdict"], "PASS")
+        self.assertEqual(cmp["root_cause"]["candidate"]["code"], "NONE")
+
+    def test_compare_separates_voltage_sag_and_rejects_sag_regression(self) -> None:
+        baseline_rows = self._load_baseline_rows()
+        # Candidate stays cool (no clamp) over 14 min, but introduces severe battery voltage sag (< 3600 mV)
+        cand_pts = [
+            (t, round(37.2 + (t / 840.0) * 1.4, 2), 3520 if t == 420 else 3900, -450)
+            for t in range(0, 841, 60)
+        ]
+        cmp = analyzer.compare_runs(baseline_rows, _make_series(cand_pts), align_mode="temp")
+        self.assertEqual(cmp["verdict"], "REJECT")
+        self.assertEqual(cmp["root_cause"]["baseline"]["code"], "THERMAL_CLAMP")
+        self.assertEqual(cmp["root_cause"]["candidate"]["code"], "VOLTAGE_SAG")
+
+    def test_compare_rejects_aborted_short_candidate(self) -> None:
+        baseline_rows = self._load_baseline_rows()
+        short_pts = [(0, 37.2, 4296, -80), (20, 37.25, 4296, -80)]
+        cmp = analyzer.compare_runs(baseline_rows, _make_series(short_pts))
+        self.assertEqual(cmp["verdict"], "REJECT")
+
+
+class TestUnpluggedClampAndDeviceMetadata(unittest.TestCase):
+    def test_verdansk_unplugged_clamp_and_isolated_no_false_positives(self) -> None:
+        verdansk_wifi = REPO_ROOT / "telemetry_verdansk_wifi_1.csv"
+        if verdansk_wifi.is_file():
+            with verdansk_wifi.open("r", newline="", encoding="utf-8") as f:
+                v_rows = list(csv.DictReader(f))
+            rep = analyzer.analyze_samples(v_rows)
+            self.assertTrue(rep["clamp_detected"])
+            self.assertEqual(rep["clamp"]["mode"], "battery")
+            self.assertEqual(rep["clamp_timestamp"], "14:13:59")
+            self.assertEqual(rep["clamp"]["elapsed_formatted"], "16m 32s")
+            self.assertEqual(rep["clamp"]["temp_c"], 40.0)
+
+            with BASELINE_CSV.open("r", newline="", encoding="utf-8") as f:
+                b_rows = list(csv.DictReader(f))
+            cmp = analyzer.compare_runs(b_rows, v_rows)
+            self.assertEqual(cmp["verdict"], "REJECT")
+
+        for clean_name in (
+            "telemetry_isolated_usb_1.csv",
+            "telemetry_isolated_usb_2.csv",
+            "telemetry_isolated_wifi_1.csv",
+            "telemetry_isolated_wifi_2.csv",
+        ):
+            path = REPO_ROOT / clean_name
+            if path.is_file():
+                with path.open("r", newline="", encoding="utf-8") as f:
+                    rows = list(csv.DictReader(f))
+                rep = analyzer.analyze_samples(rows)
+                self.assertFalse(rep["clamp_detected"], f"Unexpected false clamp in {clean_name}")
+
+    def test_unplugged_no_false_clamp_when_bursts_continue(self) -> None:
+        # Unplugged phone reaches 40.0 °C but keeps sustaining 6.0 W combat bursts -> NOT clamped
+        pts = [
+            (0, 35.0, 3900, -1000),
+            (60, 37.0, 3850, -1600),
+            (120, 39.8, 3800, -1550),
+            (150, 39.9, 3795, -1600),
+            (180, 40.0, 3790, -1580),
+            (210, 40.0, 3795, -1560),
+            (240, 40.0, 3792, -1610),
+        ]
+        rep = analyzer.analyze_samples(_make_series(pts))
+        self.assertFalse(rep["clamp_detected"])
+
+    def test_normalize_device_metadata_omits_pii_and_computes_health(self) -> None:
+        ld = {
+            "ProductType": "iPhone14,5",
+            "ProductVersion": "27.2.1",
+            "BuildVersion": "24B156",
+            "DeviceName": "Private User iPhone",
+            "UniqueDeviceID": "00008110-SECRET",
+        }
+        bat = {
+            "Temperature": 3239,
+            "CurrentCapacity": 76,
+            "CycleCount": 1138,
+            "ExternalConnected": False,
+            "Serial": "SECRET-SERIAL",
+            "BatteryData": {
+                "DesignCapacity": 3208,
+                "NominalChargeCapacity": 2439,
+                "FullChargeCapacity": 2484,
+            },
+            "PowerTelemetryData": {
+                "SystemLoad": 3540,
+                "SystemPowerIn": 0,
+            },
+            "AdapterDetails": {
+                "Description": None,
+                "Watts": 0,
+            },
+        }
+        meta = analyzer.normalize_device_metadata(ld, bat, transport="wifi")
+        self.assertEqual(meta["model_name"], "iPhone 13")
+        self.assertEqual(meta["ios_version"], "27.2.1")
+        self.assertEqual(meta["cycle_count"], 1138)
+        self.assertAlmostEqual(meta["battery_health_pct"], 76.0, places=1)
+        self.assertAlmostEqual(meta["system_load_w"], 3.54, places=2)
+        self.assertEqual(meta["transport"], "wifi")
+        # Ensure no PII leaks into normalized metadata
+        serialized = str(meta)
+        self.assertNotIn("Private User", serialized)
+        self.assertNotIn("SECRET", serialized)
 
 
 if __name__ == "__main__":

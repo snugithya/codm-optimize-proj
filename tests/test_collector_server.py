@@ -96,6 +96,100 @@ class TestCollectorUtilities(unittest.TestCase):
             self.assertEqual(rows[0]["temp_c"], 37.19)
             self.assertEqual(rows[0]["amperage_ma"], -243)
 
+    def test_live_collector_watch_only_writes_no_csv_and_updates_config(self) -> None:
+        ticks = {"n": 0}
+        base_dt = datetime(2026, 12, 19, 13, 0, 0)
+
+        def fake_reader() -> dict:
+            ticks["n"] += 1
+            return {
+                "Temperature": 3620,
+                "Voltage": 4296,
+                "InstantAmperage": 0,
+                "CurrentCapacity": 95,
+                "IsCharging": False,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            coll = collector.LiveCollector(
+                base_dir=tmp,
+                battery_reader=fake_reader,
+                now_fn=lambda: base_dt + timedelta(seconds=ticks["n"] * 2),
+            )
+            q = coll.subscribe()
+            coll.start(label="cooldown_watch", interval_sec=1.0, cooldown_target_c=35.0, save_csv=False)
+
+            got_sample = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                try:
+                    msg = q.get(timeout=0.5)
+                    if msg["event"] == "sample":
+                        got_sample = True
+                        break
+                except Exception:
+                    pass
+
+            self.assertTrue(got_sample)
+            snap_before = coll.get_snapshot(include_series=False)
+            self.assertFalse(snap_before["report"]["cooldown"]["ready"])
+
+            # Raise target above current 36.2 °C live without restarting
+            updated = coll.update_config(cooldown_target_c=36.5)
+            self.assertEqual(updated["cooldown_target_c"], 36.5)
+            self.assertTrue(updated["report"]["cooldown"]["ready"])
+
+            final_status = coll.stop()
+            coll.unsubscribe(q)
+            self.assertFalse(final_status["file_written"])
+            self.assertEqual(list(Path(tmp).glob("*.csv")), [])
+
+    def test_live_collector_auto_mode_fails_over_from_usb_to_wifi(self) -> None:
+        base_dt = datetime(2026, 12, 19, 13, 10, 0)
+        ticks = {"n": 0}
+
+        def usb_unplugged() -> dict:
+            raise collector.DeviceReadError("No iPhone detected over USB.")
+
+        def wifi_ok() -> dict:
+            ticks["n"] += 1
+            return {
+                "Temperature": 3840,
+                "Voltage": 4090,
+                "InstantAmperage": 2**64 - 410,
+                "CurrentCapacity": 78,
+                "IsCharging": False,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            coll = collector.LiveCollector(
+                base_dir=tmp,
+                battery_reader=usb_unplugged,
+                wifi_battery_reader=wifi_ok,
+                now_fn=lambda: base_dt + timedelta(seconds=ticks["n"] * 2),
+            )
+            q = coll.subscribe()
+            coll.start(label="wifi_test", interval_sec=1.0, save_csv=False, connection="auto")
+
+            sample_payload = None
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                try:
+                    msg = q.get(timeout=0.5)
+                    if msg["event"] == "sample":
+                        sample_payload = msg["data"]
+                        break
+                except Exception:
+                    pass
+
+            coll.stop()
+            coll.unsubscribe(q)
+
+            self.assertIsNotNone(sample_payload)
+            self.assertEqual(sample_payload["status"]["active_transport"], "wifi")
+            self.assertEqual(sample_payload["sample"]["temp_c"], 38.4)
+            self.assertEqual(sample_payload["sample"]["amperage_ma"], -410)
+
 
 class TestServerAPI(unittest.TestCase):
     def setUp(self) -> None:
@@ -107,13 +201,31 @@ class TestServerAPI(unittest.TestCase):
         self.live_collector = collector.LiveCollector(
             base_dir=self._tmp.name,
             battery_reader=disconnected_reader,
+            wifi_battery_reader=disconnected_reader,
         )
+        self._mock_device_info = {
+            "model_id": "iPhone14,5",
+            "model_name": "iPhone 13",
+            "ios_version": "27.2.1",
+            "cycle_count": 1138,
+            "battery_health_pct": 76.0,
+            "system_load_w": 0.22,
+            "transport": "wifi",
+        }
+        self._device_connected_flag = True
+
+        def fake_device_reader(conn: str) -> dict:
+            if not self._device_connected_flag:
+                raise collector.DeviceReadError("No iPhone detected.")
+            return dict(self._mock_device_info)
+
         self.httpd = server.create_server(
             host="127.0.0.1",
             port=0,
             base_dir=REPO_ROOT,
             web_dir=REPO_ROOT / "web",
             live_collector=self.live_collector,
+            device_reader=fake_device_reader,
         )
         self.port = self.httpd.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -208,6 +320,9 @@ class TestServerAPI(unittest.TestCase):
         js_ids = set(re.findall(r'getElementById\("([^"]+)"\)', js_text))
         self.assertTrue(js_ids, "Expected app.js to reference DOM element IDs")
         self.assertEqual(js_ids - html_ids, set(), f"Missing IDs in index.html: {js_ids - html_ids}")
+        # Prevent HiDPI canvas resize feedback loop: never read back mutable height attribute
+        self.assertNotIn('getAttribute("height")', js_text)
+        self.assertIn("data-height=", html_text)
 
     def test_agents_md_shorthand_api_aliases(self) -> None:
         started = self._post_json("/api/start", {"label": "alias_test"})
@@ -217,6 +332,97 @@ class TestServerAPI(unittest.TestCase):
         with urlopen(f"{self.base_url}/api/stream", timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.readline().decode("utf-8").strip(), "event: snapshot")
+
+    def test_cooldown_query_param_and_live_config_endpoint(self) -> None:
+        # Baseline ends at 40.29 °C: not ready at 35.0 °C, ready at 40.5 °C
+        cool_35 = self._get_json("/api/analyze?file=telemetry_baseline.csv&cooldown_target=35.0")
+        self.assertFalse(cool_35["report"]["cooldown_ready"])
+        self.assertEqual(cool_35["report"]["cooldown"]["target_temp_c"], 35.0)
+
+        cool_405 = self._get_json("/api/analyze?file=telemetry_baseline.csv&cooldown_target=40.5")
+        self.assertTrue(cool_405["report"]["cooldown_ready"])
+        self.assertEqual(cool_405["report"]["cooldown"]["status"], "READY")
+
+        # Live config endpoint updates target temperature immediately
+        cfg = self._post_json("/api/live/config", {"cooldown_target_c": 34.5})
+        self.assertEqual(cfg["cooldown_target_c"], 34.5)
+        self.assertEqual(cfg["report"]["cooldown"]["target_temp_c"], 34.5)
+
+        # Watch-only start accepted cleanly (including wireless connection modes)
+        started = self._post_json(
+            "/api/live/start",
+            {"label": "watch_test", "save_csv": False, "cooldown_target_c": 34.0, "connection": "wifi"},
+        )
+        self.assertTrue(started["running"])
+        self.assertFalse(started["save_csv"])
+        self.assertIsNone(started["output_file"])
+        self.assertEqual(started["cooldown_target_c"], 34.0)
+        self.assertEqual(started["connection"], "wifi")
+        self._post_json("/api/live/stop", {})
+
+        # Reject invalid connection mode
+        req = Request(
+            f"{self.base_url}/api/live/start",
+            data=json.dumps({"label": "bad", "connection": "bluetooth"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as ctx_conn:
+            urlopen(req, timeout=5)
+        try:
+            self.assertEqual(ctx_conn.exception.code, 400)
+        finally:
+            ctx_conn.exception.close()
+
+    def test_compare_endpoint_and_validation(self) -> None:
+        cmp = self._get_json(
+            "/api/compare?baseline=telemetry_baseline.csv&candidate=telemetry_baseline.csv&align=temp"
+        )
+        self.assertEqual(cmp["verdict"], "REJECT")
+        self.assertEqual(cmp["alignment"]["mode_used"], "temp")
+        self.assertEqual(cmp["root_cause"]["baseline"]["code"], "THERMAL_CLAMP")
+        self.assertEqual(len(cmp["series"]["baseline"]), 378)
+        self.assertEqual(len(cmp["series"]["candidate"]), 378)
+
+        # Reject invalid align mode
+        with self.assertRaises(HTTPError) as ctx_align:
+            urlopen(
+                f"{self.base_url}/api/compare?baseline=telemetry_baseline.csv&candidate=telemetry_baseline.csv&align=bogus",
+                timeout=5,
+            )
+        try:
+            self.assertEqual(ctx_align.exception.code, 400)
+        finally:
+            ctx_align.exception.close()
+
+        # Block path traversal in compare params
+        with self.assertRaises(HTTPError) as ctx_path:
+            urlopen(
+                f"{self.base_url}/api/compare?baseline=telemetry_baseline.csv&candidate=../logger.py",
+                timeout=5,
+            )
+        try:
+            self.assertEqual(ctx_path.exception.code, 400)
+        finally:
+            ctx_path.exception.close()
+
+    def test_device_endpoint_and_release_assets(self) -> None:
+        resp_ok = self._get_json("/api/device?connection=auto")
+        self.assertTrue(resp_ok["connected"])
+        self.assertEqual(resp_ok["device"]["model_name"], "iPhone 13")
+        self.assertEqual(resp_ok["device"]["cycle_count"], 1138)
+
+        # Graceful response when disconnected
+        self._device_connected_flag = False
+        resp_off = self._get_json("/api/device?connection=wifi")
+        self.assertFalse(resp_off["connected"])
+        self.assertIsNone(resp_off["device"])
+        self.assertIn("No iPhone", resp_off["error"])
+
+        # Release files present
+        self.assertTrue((REPO_ROOT / "start_profiler.bat").is_file())
+        self.assertTrue((REPO_ROOT / "LICENSE").is_file())
+        self.assertTrue((REPO_ROOT / "README.md").is_file())
 
 
 if __name__ == "__main__":
