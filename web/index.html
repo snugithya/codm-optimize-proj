@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Thermal-Clamp Profiler — iOS USB Telemetry</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header & Mode Switcher -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="pulse-dot" id="header-pulse"></span>
+        </div>
+        <div class="brand-text">
+          <h1>Thermal-Clamp Profiler</h1>
+          <p class="subtitle">iOS USB Battery &amp; Thermal Telemetry · Milestone 1</p>
+        </div>
+      </div>
+
+      <nav class="mode-toggle" role="tablist" aria-label="Profiler mode">
+        <button
+          type="button"
+          id="btn-mode-inspect"
+          class="mode-btn active"
+          role="tab"
+          aria-selected="true"
+        >
+          Inspect Saved Run
+        </button>
+        <button
+          type="button"
+          id="btn-mode-live"
+          class="mode-btn"
+          role="tab"
+          aria-selected="false"
+        >
+          Live USB Monitor
+        </button>
+      </nav>
+    </header>
+
+    <!-- Context Toolbar -->
+    <section class="toolbar" aria-label="Session controls">
+      <!-- Inspect Saved Run Controls -->
+      <div id="controls-inspect" class="control-group">
+        <label class="field-label" for="run-select">Saved Run</label>
+        <select id="run-select" class="select-input" aria-label="Select telemetry CSV run"></select>
+        <button type="button" id="btn-refresh-runs" class="btn btn-secondary">Refresh</button>
+        <div class="run-meta-pill" id="inspect-meta">Loading baseline telemetry…</div>
+      </div>
+
+      <!-- Live USB Monitor Controls -->
+      <div id="controls-live" class="control-group hidden">
+        <label class="field-label" for="live-label-input">Run Label</label>
+        <div class="label-input-wrap">
+          <span class="label-prefix">telemetry_</span>
+          <input
+            type="text"
+            id="live-label-input"
+            class="text-input"
+            value="live"
+            placeholder="e.g. fan_case_off"
+            maxlength="48"
+            autocomplete="off"
+          >
+          <span class="label-suffix">.csv</span>
+        </div>
+        <button type="button" id="btn-live-start" class="btn btn-primary">Start Recording</button>
+        <button type="button" id="btn-live-stop" class="btn btn-danger" disabled>Stop Recording</button>
+        <div class="live-status-pill status-idle" id="live-status-pill">
+          <span class="status-dot"></span>
+          <span id="live-status-text">READY · USB IDLE</span>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+        <span class="meta-chip" id="session-duration-chip">Duration: --</span>
+        <span class="meta-chip" id="session-updates-chip">Updates: --</span>
+      </div>
+    </section>
+
+    <!-- Live diagnostic notice banner (only visible when Live USB reports status/errors) -->
+    <div id="live-banner" class="notice-banner hidden" role="status" aria-live="polite"></div>
+
+    <!-- KPI Cards Strip -->
+    <section class="kpi-grid" aria-label="Key telemetry indicators">
+      <article class="kpi-card">
+        <div class="kpi-label">Battery Temp (Current / Peak)</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value accent-temp" id="kpi-temp-current">--</span>
+          <span class="kpi-divider">/</span>
+          <span class="kpi-secondary accent-temp-peak" id="kpi-temp-peak">--</span>
+        </div>
+        <div class="kpi-sub" id="kpi-temp-sub">Start -- · Min --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Heating Slope (°C/min)</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-slope-recent">--</span>
+          <span class="kpi-unit">°C/min</span>
+        </div>
+        <div class="kpi-sub" id="kpi-slope-sub">Overall -- · Peak --</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Time-to-Throttle</div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-ttt">--</span>
+        </div>
+        <div class="kpi-sub" id="kpi-ttt-sub">Thermal Cliff 40.5 °C</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Clamp Status</div>
+        <div class="kpi-value-row">
+          <span class="status-badge badge-ok" id="kpi-clamp-badge">OK</span>
+        </div>
+        <div class="kpi-sub" id="kpi-clamp-sub">No clamp detected</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Voltage Health</div>
+        <div class="kpi-value-row">
+          <span class="status-badge badge-ok" id="kpi-voltage-badge">OK</span>
+        </div>
+        <div class="kpi-sub" id="kpi-voltage-sub">Min -- mV · Peak -- mA</div>
+      </article>
+    </section>
+
+    <!-- Synchronized 3-Panel Telemetry Chart -->
+    <section class="charts-card" aria-label="Synchronized telemetry charts">
+      <div class="charts-header">
+        <div class="charts-title-group">
+          <h2 id="charts-title">Telemetry Waveform</h2>
+          <div class="legend">
+            <span class="legend-item"><i class="swatch swatch-temp"></i>Temp (°C)</span>
+            <span class="legend-item"><i class="swatch swatch-thresh"></i>40.0 °C Threshold</span>
+            <span class="legend-item"><i class="swatch swatch-clamp"></i>Thermal Clamp</span>
+            <span class="legend-item"><i class="swatch swatch-current"></i>Current (mA)</span>
+            <span class="legend-item"><i class="swatch swatch-voltage"></i>Voltage (mV)</span>
+          </div>
+        </div>
+        <div class="hover-readout" id="hover-readout">
+          Hover any panel to inspect synchronized sample values
+        </div>
+      </div>
+
+      <div class="canvas-stack" id="canvas-stack">
+        <div class="panel-wrap">
+          <div class="panel-tag">
+            <span>BATTERY TEMPERATURE</span>
+            <span class="panel-unit">°C</span>
+          </div>
+          <canvas id="canvas-temp" class="chart-canvas" height="210"></canvas>
+        </div>
+
+        <div class="panel-wrap">
+          <div class="panel-tag">
+            <span>BATTERY NET CURRENT</span>
+            <span class="panel-unit">mA (negative = battery discharge)</span>
+          </div>
+          <canvas id="canvas-current" class="chart-canvas" height="175"></canvas>
+        </div>
+
+        <div class="panel-wrap">
+          <div class="panel-tag">
+            <span>BATTERY VOLTAGE</span>
+            <span class="panel-unit">mV</span>
+          </div>
+          <canvas id="canvas-voltage" class="chart-canvas" height="175"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- Diagnostic Summary Footer -->
+    <section class="diagnostics-card" aria-label="Analysis summary">
+      <div class="diag-row">
+        <span class="diag-label">Diagnostic Verdict</span>
+        <span class="diag-text" id="diag-reason">Loading analysis…</span>
+      </div>
+      <div class="diag-stats">
+        <span id="diag-40c">40.0 °C Crossed: --</span>
+        <span id="diag-power">Peak Discharge: --</span>
+        <span id="diag-soc">Battery SoC: --</span>
+        <span id="diag-window">Time Range: --</span>
+      </div>
+    </section>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
