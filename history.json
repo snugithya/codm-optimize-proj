@@ -1,0 +1,14 @@
+[
+  {
+    "file": "telemetry_baseline.csv",
+    "note": "BR baseline, 18m51s, started hot 37.19C at 95% USB, hard lag last 3-4 min, 3-10 FPS last min",
+    "stats": {
+      "samples": 378,
+      "start_temp_c": 37.19,
+      "peak_temp_c": 40.59,
+      "min_voltage_mv": 4279,
+      "avg_power_w": 0.112,
+      "peak_power_w": 1.16
+    }
+  }
+]
